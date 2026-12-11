@@ -99,6 +99,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\...\Patch-Termsrv.ps1
 
 本机实测：命中 `0x1E855` 一处，补丁后 `TermService` 正常，控制台 `admin`（session 3）与 RDP `User`（session 4）同时 Active。
 
+### 3.4 Windows 11 24H2/25H2（build 26100）实测：改用 Win24H2 模式
+
+- 旧的 12 字节模式 `39 81 3C 06 00 00 0F ... 00` 在这类版本里虽然能匹配前缀，但末字节不是 `00`，`scripts/Patch-Termsrv.ps1` 会 0 命中并安全退出（不会误改）。
+- 上游 `assets/TermsrvPatcher.ps1` 按 `DisplayVersion` 自动选族，build ≥ 26000 会选 `Win25H2`，实测该模式 0 命中；真正可用的是 **Win24H2** 族：
+  - 原字节：`8B 81 38 06 00 00 39 81 3C 06 00 00 75 16`
+  - 补丁后：`B8 00 01 00 00 89 81 38 06 00 00 90 EB 14`
+- 实测 `10.0.26100.9949`（Win11 24H2/25H2）命中 1 处 `0x94A6F`，补丁后 `TermService` 正常，控制台会话与 RDP 会话并存。
+- 脚本仍要求「命中数必须为 1」，并在替换前把 14 字节原样写入 `termsrv.dll.copy` 与 `C:\JustSmart\Logs\TermsrvPatch\termsrv.dll.orig`。
+
 ### 3.3 方案 B：RDPWrap（内置资源，仅在 ini 覆盖当前 build 时使用）
 
 现场无法访问 GitHub，技能已内置：
@@ -173,6 +182,10 @@ Register-ScheduledTask -TaskName 'EnableUserSession-Boot' -Action $action -Trigg
 ```
 
 **关键坑（实测）**：回环 RDP 不要用 `.rdp` 文件 + `authentication level:i:0`，mstsc 会在握手前中止、不产生会话；必须用 `cmdkey` 存凭据 + `mstsc /v:127.0.0.2 /w:1024 /h:768`。SYSTEM（session 0）下同样可用，且窗口不可见，满足“静默”。
+
+**Windows 11 26100 差异（实测 10.0.26100.9949）**：在 SYSTEM（session 0）里启动的 mstsc 会在 SSL/认证阶段被客户端中止（RDPClient 事件 1026，原因 2308/1800），不产生会话。此时把 `EnableUserSession-Boot` 注册为 **`AtLogOn <控制台用户>` + `Interactive` + `Highest`**（延时 90 秒）即可，由控制台已登录用户执行回环 RDP；控制台会话不受影响。
+
+**证书前提**：回环用 IP（127.0.0.2）时，若 RDP 监听证书不含该 IP 的 SAN，客户端校验失败又无法弹证书对话框（session 0 / 隐藏窗口），会直接断开。可给 `RDP-Tcp` 换一张含 `DNS=<主机名>` 与 `IPAddress=127.0.0.1/127.0.0.2/<业务IP>` 的自签证书（写 `HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp\SSLCertificateSHA1Hash`），并把证书导入 `LocalMachine\Root`，同时给私钥文件 `C:\ProgramData\Microsoft\Crypto\Keys\<UniqueName>` 授予 `NETWORK SERVICE:(R)`，否则 TermService 无法完成 TLS 握手（表现为连上即断、无任何登录审计事件）。
 
 本机实测（2026-12-11）：注销 User 会话后手动触发任务，60 秒内出现 `rdp-tcp#6 User Active`，控制台 `admin`(session 3) 保持 Active，任务结果 0，`5902` 返回 `RFB 003.008`、`10023` 返回 `status=running` 且 `whoami=optpc\user`。
 
