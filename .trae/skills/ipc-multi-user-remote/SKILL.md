@@ -13,6 +13,7 @@ description: 给工控机（如 192.168.1.99）配置多用户并发登录：新
   - 现场：控制台 `admin` 会话（检测软件、相机 SDK、PLC 触发都在这）。
   - 远程：`User` 会话，可用 RDP 或 VNC 进入；互不影响。
   - VNC `5902` 与隐藏 HTTP Shell `10023` 都运行在 `User` 会话里，只在 `User` 会话存在时监听。
+  - `User` 会话由开机任务自动静默创建（回环 RDP 一次，见 §6），控制台仍自动登录 `admin`，不需要人工用 RDP 激活。
 
 > 本机实测环境：Windows 10 IoT 企业版 LTSC 19044，`termsrv.dll` = `10.0.19041.4522`，TightVNC 2.8.87，主机名 `OPTPC`，HTTP Shell 10022 跑在 `admin` 会话。
 
@@ -151,30 +152,42 @@ Invoke-RestMethod http://192.168.1.99:10023/health          # status=running
 # whoami 应返回 optpc\user，MainWindowHandle=0
 ```
 
-## 6. 首次激活会话，之后用 VNC
+## 6. 会话自动使能（开机静默创建 User 会话）
 
-`5902` / `10023` 都只在 `User` 会话存在时监听，而 `User` 平时不登录控制台。做法是**先用 RDP 登录一次**建立会话，然后断开（会话变 `Disc` 但保留），之后只用 VNC。
+Windows 无法从用户态凭空创建交互式会话，能自动建立会话的只有 RDP。做法是**开机后用回环地址 RDP 登录一次**，会话建立后立刻关掉客户端，会话保留为 `Disc`，`5902` / `10023` 随之自动监听；控制台的 `admin` 自动登录桌面完全不受影响。
 
-在操作员电脑上执行（需要 `mstsc`）：
+- 脚本：`scripts/Enable-UserSession-Boot.ps1`（部署到 `C:\JustSmart\Scripts\`）。
+- 计划任务：`EnableUserSession-Boot`，`AtStartup` + 延时 90 秒（等控制台自动登录完成）、`SYSTEM`、`Highest`、`ExecutionTimeLimit=10min`。
+- 幂等：已存在同名会话时直接退出，不会每次开机多建会话。
+- 日志：`C:\JustSmart\Logs\Enable-UserSession-Boot.log`。
+
+```powershell
+# 在工控机上以管理员注册（SYSTEM 身份可在 session 0 静默运行，不会在控制台弹窗）
+$action = New-ScheduledTaskAction -Execute 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' `
+  -Argument '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "C:\JustSmart\Scripts\Enable-UserSession-Boot.ps1"'
+$trigger = New-ScheduledTaskTrigger -AtStartup
+$trigger.Delay = 'PT90S'
+$principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+Register-ScheduledTask -TaskName 'EnableUserSession-Boot' -Action $action -Trigger $trigger `
+  -Principal $principal -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -MultipleInstances IgnoreNew) -Force
+```
+
+**关键坑（实测）**：回环 RDP 不要用 `.rdp` 文件 + `authentication level:i:0`，mstsc 会在握手前中止、不产生会话；必须用 `cmdkey` 存凭据 + `mstsc /v:127.0.0.2 /w:1024 /h:768`。SYSTEM（session 0）下同样可用，且窗口不可见，满足“静默”。
+
+本机实测（2026-12-11）：注销 User 会话后手动触发任务，60 秒内出现 `rdp-tcp#6 User Active`，控制台 `admin`(session 3) 保持 Active，任务结果 0，`5902` 返回 `RFB 003.008`、`10023` 返回 `status=running` 且 `whoami=optpc\user`。
+
+手动/异地激活仍可用操作员电脑脚本（需要 `mstsc`，适合排查）：
 
 ```powershell
 .\scripts\Enable-UserSession.ps1 -Ipc 192.168.1.99 -DomainUser OPTPC\User -Password Jiesi6697 -VncPort 5902
 ```
-
-脚本做的事：
-
-1. `cmdkey /generic:TERMSRV/192.168.1.99` 存凭据；
-2. 用 `authentication level:i:0`、`prompt for credentials:i:0` 的临时 `.rdp` 打开一次 `mstsc`；
-3. 通过 `http://192.168.1.99:10022/exec` 轮询 `qwinsta`，直到出现 `User` 会话；
-4. 等 20 秒让登录任务拉起 VNC 与 HTTP Shell，探测 5902；
-5. 关闭自己启动的 `mstsc`、删除凭据，**会话保持 Disc 状态**。
 
 之后：
 
 - VNC：`vncviewer 192.168.1.99:5902`（或任意 VNC/Web 客户端），看到的是 `User` 桌面；
 - PowerShell：`Invoke-RemotePowerShell.ps1 -Url http://192.168.1.99:10023`。
 
-会话丢失（注销、重启）后重跑一次 `Enable-UserSession.ps1` 即可。
+会话丢失（注销、重启）后无需人工干预，下次开机会自动重建；临时排查可直接 `Start-ScheduledTask -TaskName EnableUserSession-Boot`。
 
 ## 7. 验证清单
 
@@ -186,7 +199,7 @@ Invoke-RestMethod http://192.168.1.99:10023/health          # status=running
 | `5900` | 服务模式，控制台画面 |
 | `5902` | 应用模式，`-run` 进程在 `User` 会话，`MainWindowHandle=0` |
 | `10023` | `/health` = `running`，`whoami` = `optpc\user` |
-| 计划任务 | `TightVNC-5902-User`、`RemoteShell-User-10023` 的 `LastTaskResult=0` |
+| 计划任务 | `TightVNC-5902-User`、`RemoteShell-User-10023`、`EnableUserSession-Boot` 的 `LastTaskResult=0` |
 
 ## 8. 回滚
 
@@ -198,6 +211,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\...\Rollback-Termsrv.ps1
 # 2) 删除用户与自启
 Unregister-ScheduledTask -TaskName 'TightVNC-5902-User' -Confirm:$false
 Unregister-ScheduledTask -TaskName 'RemoteShell-User-10023' -Confirm:$false
+Unregister-ScheduledTask -TaskName 'EnableUserSession-Boot' -Confirm:$false
 Remove-LocalUser -Name User
 Remove-NetFirewallRule -DisplayName 'TightVNC 5902 Inbound'
 Remove-NetFirewallRule -DisplayName 'HTTP Shell User 10023-10040'
@@ -232,5 +246,6 @@ Remove-NetFirewallRule -DisplayName 'HTTP Shell User 10023-10040'
     ├── Rollback-Termsrv.ps1     # 还原 termsrv.dll
     ├── StartTightVNC-5902.cmd   # 用户会话内应用模式 VNC
     ├── StartRemoteShellServer.vbs # 用户会话内隐藏 HTTP Shell，端口 10023 起探测
-    └── Enable-UserSession.ps1   # 操作员电脑：RDP 登录一次激活会话，之后用 VNC
+    ├── Enable-UserSession-Boot.ps1  # 开机 SYSTEM 任务：回环 RDP 一次，静默创建 User 会话
+    └── Enable-UserSession.ps1   # 操作员电脑：RDP 登录一次激活会话（手动/排障用）
 ```
