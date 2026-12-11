@@ -28,8 +28,8 @@
 #>
 [CmdletBinding()]
 param(
-  [string]$UserName = 'User',
-  [string]$Password = 'Jiesi6697',
+  [string]$UserName = 'justsmart',
+  [string]$Password = 'justsmart',
   [int]$VncPort = 5902,
   [int]$ShellPort = 10023,
   [int]$ShellPortEnd = 10040,
